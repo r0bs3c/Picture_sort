@@ -64,7 +64,3 @@ Das erzeugt `exe\app.ico` und `exe\BilderKopierer.exe` aus [`exe/BilderKopierer.
 ## Wo wird was gespeichert?
 
 Einstellungen und Fortschritt liegen in `%APPDATA%\BilderKopierer`. Wer neu anfangen will, kann diesen Ordner einfach löschen.
-
-## Alte PowerShell-Version
-
-`BilderKopierer.ps1` und `BilderKopierer.bat` sind die erste Version als reines PowerShell-Skript. Gestartet wird sie mit Doppelklick auf die `.bat`. Serienvergleich, Duplikate, Vorladen und den modernen Startbildschirm hat nur die exe.
