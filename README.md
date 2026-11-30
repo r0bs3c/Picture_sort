@@ -19,6 +19,16 @@ Du gehst deine Fotos einzeln und groß durch, auch aus allen Unterordnern. Mit e
 
 Der Fortschritt wird automatisch gespeichert. Öffnest du denselben Quellordner später wieder, geht es genau dort weiter, wo du aufgehört hast.
 
+## Profile
+
+Für verschiedene Projekte (z. B. **Hochzeit**, **Reise nach Tansania**, **Bahamas**) kannst du Profile anlegen. Jedes Profil merkt sich seinen Quellordner, seinen Zielordner, die Sortierung und wie weit du gekommen bist.
+
+- **+ Neues Profil** auf dem Startbildschirm: Name eingeben, dann die zwei Ordner wählen. Sind noch keine Profile da, werden die gerade gewählten Ordner zum ersten Profil.
+- **Klick auf ein Profil** wechselt sofort dorthin.
+- **Rechtsklick auf ein Profil**: umbenennen oder löschen. Beim Löschen bleiben deine Fotos und Kopien unverändert.
+- Gibt es mehr Profile, als in die Zeile passen, findest du den Rest unter **„+N weitere ▾“**.
+- Im Hauptfenster steht oben rechts, welches Profil gerade aktiv ist. **O** führt zurück zur Profilauswahl.
+
 ## Tastenkürzel
 
 | Taste | Funktion |

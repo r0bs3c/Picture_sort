@@ -215,8 +215,12 @@ public static class BildTools {
         try {
             if (Array.IndexOf(orig.PropertyIdList, 0x0112) < 0) return;
             switch (orig.GetPropertyItem(0x0112).Value[0]) {
+                case 2: img.RotateFlip(RotateFlipType.RotateNoneFlipX); break;
                 case 3: img.RotateFlip(RotateFlipType.Rotate180FlipNone); break;
+                case 4: img.RotateFlip(RotateFlipType.RotateNoneFlipY); break;
+                case 5: img.RotateFlip(RotateFlipType.Rotate90FlipX); break;
                 case 6: img.RotateFlip(RotateFlipType.Rotate90FlipNone); break;
+                case 7: img.RotateFlip(RotateFlipType.Rotate270FlipX); break;
                 case 8: img.RotateFlip(RotateFlipType.Rotate270FlipNone); break;
             }
         } catch { }
@@ -272,10 +276,10 @@ public static class BildTools {
                 byte[] puffer = new byte[256 * 1024];
                 int n = fs.Read(puffer, 0, puffer.Length);
                 md5.TransformBlock(puffer, 0, n, null, 0);
-                if (fs.Length > puffer.Length + 65536) {
-                    fs.Seek(-65536, SeekOrigin.End);
-                    n = fs.Read(puffer, 0, 65536);
-                    md5.TransformBlock(puffer, 0, n, null, 0);
+                if (fs.Length > puffer.Length) {
+                    // die letzten 64 KB (bei kleineren Dateien: der ganze Rest)
+                    fs.Seek(Math.Max(puffer.Length, fs.Length - 65536), SeekOrigin.Begin);
+                    while ((n = fs.Read(puffer, 0, 65536)) > 0) md5.TransformBlock(puffer, 0, n, null, 0);
                 }
                 md5.TransformFinalBlock(new byte[0], 0, 0);
                 return f.Length + ":" + Convert.ToBase64String(md5.Hash);
@@ -380,6 +384,23 @@ public static class BildTools {
         }
     }
 
+    public static bool DateienGleich(string a, string b) {
+        try {
+            using (FileStream fa = File.OpenRead(a))
+            using (FileStream fb = File.OpenRead(b)) {
+                if (fa.Length != fb.Length) return false;
+                byte[] pa = new byte[1 << 16], pb = new byte[1 << 16];
+                while (true) {
+                    int na = fa.Read(pa, 0, pa.Length);
+                    int nb = 0;
+                    while (nb < na) { int r = fb.Read(pb, nb, na - nb); if (r <= 0) return false; nb += r; }
+                    if (na == 0) return true;
+                    for (int i = 0; i < na; i++) if (pa[i] != pb[i]) return false;
+                }
+            }
+        } catch { return false; }
+    }
+
     public static string Md5Hex(string s) {
         using (MD5 md5 = MD5.Create()) {
             StringBuilder sb = new StringBuilder();
@@ -407,9 +428,24 @@ public static class BildTools {
 // =====================================================================
 //  Einstellungen + Fortschritt  (%APPDATA%\BilderKopierer, gleiches Format wie die PowerShell-Version)
 // =====================================================================
+public class Profil {
+    public string Name, Quelle, Ziel, Sortierung = "ordner";
+    public DateTime Benutzt;
+}
+
 public class Einstellungen {
     public string Quelle, Ziel, Sortierung = "ordner";
     public List<string> Zuletzt = new List<string>();
+    public List<Profil> Profile = new List<Profil>();
+    public string AktivesProfil;
+
+    public Profil Aktiv { get { return Finde(AktivesProfil); } }
+
+    public Profil Finde(string name) {
+        if (name == null) return null;
+        foreach (Profil p in Profile) if (string.Equals(p.Name, name, StringComparison.CurrentCultureIgnoreCase)) return p;
+        return null;
+    }
 }
 
 public class Fortschritt {
@@ -435,11 +471,18 @@ public static class Speicher {
         } catch { return null; }
     }
 
+    // erst in eine Hilfsdatei schreiben, dann austauschen: ein Absturz mitten im Schreiben
+    // kann so nie den gespeicherten Fortschritt zerstoeren
     static void Schreibe(string datei, object daten) {
         try {
             Directory.CreateDirectory(Ordner);
-            File.WriteAllText(datei, Json().Serialize(daten), new UTF8Encoding(true));
-        } catch { }
+            string tmp = datei + ".tmp";
+            File.WriteAllText(tmp, Json().Serialize(daten), new UTF8Encoding(true));
+            if (File.Exists(datei)) File.Replace(tmp, datei, null, true);
+            else File.Move(tmp, datei);
+        } catch {
+            try { File.WriteAllText(datei, Json().Serialize(daten), new UTF8Encoding(true)); } catch { }
+        }
     }
 
     static string Str(Dictionary<string, object> d, string k) {
@@ -461,35 +504,74 @@ public static class Speicher {
                 if (!string.IsNullOrEmpty(s)) e.Zuletzt.Add(s);
             }
         if (e.Zuletzt.Count == 0 && e.Quelle != null) e.Zuletzt.Add(e.Quelle);
+        object pl;
+        if (d.TryGetValue("profile", out pl) && pl is System.Collections.IEnumerable && !(pl is string))
+            foreach (object o in (System.Collections.IEnumerable)pl) {
+                Dictionary<string, object> pd = o as Dictionary<string, object>;
+                string name = Str(pd, "name");
+                if (string.IsNullOrEmpty(name) || e.Finde(name) != null) continue;
+                Profil p = new Profil();
+                p.Name = name;
+                p.Quelle = Str(pd, "quelle");
+                p.Ziel = Str(pd, "ziel");
+                p.Sortierung = Str(pd, "sortierung") == "datum" ? "datum" : "ordner";
+                DateTime t;
+                if (DateTime.TryParse(Str(pd, "benutzt"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t)) p.Benutzt = t;
+                e.Profile.Add(p);
+            }
+        Profil aktiv = e.Finde(Str(d, "profil"));
+        if (aktiv != null) e.AktivesProfil = aktiv.Name;
         return e;
     }
 
+    // Ist ein Profil aktiv, werden dessen Ordner + Sortierung automatisch mitgespeichert
     public static void SpeichereEinst(Einstellungen e) {
+        Profil a = e.Aktiv;
+        if (a != null) { a.Quelle = e.Quelle; a.Ziel = e.Ziel; a.Sortierung = e.Sortierung; }
         Dictionary<string, object> d = new Dictionary<string, object>();
         d["quelle"] = e.Quelle;
         d["ziel"] = e.Ziel;
         d["sortierung"] = e.Sortierung;
         d["zuletzt"] = e.Zuletzt;
+        d["profil"] = a != null ? a.Name : null;
+        List<object> liste = new List<object>();
+        foreach (Profil p in e.Profile) {
+            Dictionary<string, object> pd = new Dictionary<string, object>();
+            pd["name"] = p.Name;
+            pd["quelle"] = p.Quelle;
+            pd["ziel"] = p.Ziel;
+            pd["sortierung"] = p.Sortierung;
+            pd["benutzt"] = p.Benutzt.ToString("o", CultureInfo.InvariantCulture);
+            liste.Add(pd);
+        }
+        d["profile"] = liste;
         Schreibe(EinstDatei, d);
     }
 
-    static string FortschrittDatei(string quelle) {
-        string datei = Path.Combine(Ordner, "fortschritt_" + BildTools.Md5Hex(quelle.TrimEnd('\\').ToLower()) + ".json");
+    static string Norm(string p) { return p == null ? "" : p.TrimEnd('\\').ToLowerInvariant(); }
+
+    // Fortschritt pro Bilderordner UND Zielordner (zwei Profile mit gleichem Bilderordner stoeren sich nicht)
+    static string FortschrittDatei(string quelle, string ziel) {
+        string datei = Path.Combine(Ordner, "fortschritt_" + BildTools.Md5Hex(Norm(quelle) + "|" + Norm(ziel)) + ".json");
         if (File.Exists(datei) || !Directory.Exists(Ordner)) return datei;
-        // aeltere Versionen: Datei pro Quelle+Ziel -> uebernehmen
+        // noch keiner da: Stand von frueher fuer denselben Bilderordner uebernehmen (am liebsten mit gleichem Ziel)
         FileInfo best = null;
+        bool bestZiel = false;
         try {
             foreach (FileInfo f in new DirectoryInfo(Ordner).GetFiles("fortschritt_*.json")) {
-                if (BildTools.Gleich(Str(Lade(f.FullName), "quelle"), quelle) && (best == null || f.LastWriteTime > best.LastWriteTime)) best = f;
+                Dictionary<string, object> d = Lade(f.FullName);
+                if (!BildTools.Gleich(Str(d, "quelle"), quelle)) continue;
+                bool z = BildTools.Gleich(Str(d, "ziel"), ziel);
+                if (best == null || (z && !bestZiel) || (z == bestZiel && f.LastWriteTime > best.LastWriteTime)) { best = f; bestZiel = z; }
             }
             if (best != null) File.Copy(best.FullName, datei);
         } catch { }
         return datei;
     }
 
-    public static Fortschritt LadeFortschritt(string quelle) {
+    public static Fortschritt LadeFortschritt(string quelle, string ziel) {
         Fortschritt f = new Fortschritt();
-        Dictionary<string, object> d = Lade(FortschrittDatei(quelle));
+        Dictionary<string, object> d = Lade(FortschrittDatei(quelle, ziel));
         if (d == null) return f;
         f.Letztes = Str(d, "letztes");
         object k;
@@ -498,7 +580,8 @@ public static class Speicher {
             if (kd != null)
                 foreach (KeyValuePair<string, object> p in kd) {
                     string z = p.Value as string;
-                    if (z != null && File.Exists(z)) f.Kopiert[p.Key] = z;
+                    // nur Kopien, die wirklich im aktuellen Zielordner liegen
+                    try { if (z != null && BildTools.Gleich(Path.GetDirectoryName(z), ziel) && File.Exists(z)) f.Kopiert[p.Key] = z; } catch { }
                 }
         }
         return f;
@@ -510,7 +593,7 @@ public static class Speicher {
         d["ziel"] = ziel;
         d["letztes"] = letztes;
         d["kopiert"] = kopiert;
-        Schreibe(FortschrittDatei(quelle), d);
+        Schreibe(FortschrittDatei(quelle, ziel), d);
     }
 }
 
@@ -578,6 +661,111 @@ public static class OrdnerDialog {
 }
 
 // =====================================================================
+//  Kleiner Dialog: Namen fuer ein Profil eingeben
+// =====================================================================
+public class NameDialog : ModernForm {
+    TextBox box;
+    Label fehler;
+    Func<string, string> pruefe;
+    string ergebnis;
+
+    // pruefe: liefert eine Fehlermeldung oder null, wenn der Name passt
+    public static string Frage(IWin32Window owner, string titel, string text, string vorgabe, Func<string, string> pruefe) {
+        using (NameDialog d = new NameDialog(titel, text, vorgabe, pruefe))
+            return d.ShowDialog(owner) == DialogResult.OK ? d.ergebnis : null;
+    }
+
+    NameDialog(string titel, string text, string vorgabe, Func<string, string> pruefe) {
+        this.pruefe = pruefe;
+        Text = titel;
+        Icon = Program.AppIcon;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
+        StartPosition = FormStartPosition.CenterParent;
+        BackColor = Color.FromArgb(29, 29, 33);
+        ForeColor = Color.White;
+        Font = new Font("Segoe UI", 10.5f);
+        float S;
+        using (Graphics g = CreateGraphics()) S = g.DpiX / 96f;
+        int pad = (int)(22 * S), w = (int)(420 * S);
+
+        Label l = new Label();
+        l.Text = text; l.AutoSize = false; l.ForeColor = Color.FromArgb(205, 205, 212);
+        l.Location = new Point(pad, pad); l.Size = new Size(w, (int)(46 * S));
+        box = new TextBox();
+        box.Text = vorgabe ?? ""; box.MaxLength = 60; box.BorderStyle = BorderStyle.FixedSingle;
+        box.BackColor = Color.FromArgb(44, 44, 50); box.ForeColor = Color.White; box.Font = new Font("Segoe UI", 12.5f);
+        box.Location = new Point(pad, l.Bottom + (int)(4 * S)); box.Width = w;
+        box.TextChanged += delegate { fehler.Text = ""; };
+        fehler = new Label();
+        fehler.AutoSize = false; fehler.ForeColor = Color.FromArgb(240, 115, 100);
+        fehler.Location = new Point(pad, box.Bottom + (int)(6 * S)); fehler.Size = new Size(w, (int)(24 * S));
+
+        Button ok = Knopf("Speichern", Stil.Gruen, S);
+        Button ab = Knopf("Abbrechen", Color.FromArgb(58, 58, 66), S);
+        int by = fehler.Bottom + (int)(8 * S);
+        ok.Location = new Point(pad + w - ok.Width, by);
+        ab.Location = new Point(ok.Left - (int)(10 * S) - ab.Width, by);
+        ok.Click += delegate {
+            string n = box.Text.Trim();
+            string f = n.Length == 0 ? "Bitte einen Namen eingeben" : (pruefe != null ? pruefe(n) : null);
+            if (f != null) { fehler.Text = f; box.Focus(); return; }
+            ergebnis = n;
+            DialogResult = DialogResult.OK;
+        };
+        ab.DialogResult = DialogResult.Cancel;
+        AcceptButton = ok; CancelButton = ab;
+        Controls.AddRange(new Control[] { l, box, fehler, ab, ok });
+        ClientSize = new Size(w + 2 * pad, ok.Bottom + pad);
+        Shown += delegate { box.Focus(); box.SelectAll(); };
+    }
+
+    static Button Knopf(string text, Color farbe, float S) {
+        Button b = new Button();
+        b.Text = text;
+        b.FlatStyle = FlatStyle.Flat;
+        b.FlatAppearance.BorderSize = 0;
+        b.FlatAppearance.MouseOverBackColor = Stil.Heller(farbe, 40);
+        b.BackColor = farbe; b.ForeColor = Color.White;
+        b.Font = new Font("Segoe UI Semibold", 10.5f);
+        b.Size = new Size((int)(120 * S), (int)(36 * S));
+        b.Cursor = Cursors.Hand;
+        return b;
+    }
+}
+
+// dunkles Rechtsklick-Menue passend zum Programm
+public class DunklesMenue : ContextMenuStrip {
+    class Farben : ProfessionalColorTable {
+        static readonly Color Grund = Color.FromArgb(40, 40, 46), Hell = Color.FromArgb(64, 64, 72), Rand = Color.FromArgb(72, 72, 80);
+        public override Color ToolStripDropDownBackground { get { return Grund; } }
+        public override Color MenuBorder { get { return Rand; } }
+        public override Color MenuItemBorder { get { return Hell; } }
+        public override Color MenuItemSelected { get { return Hell; } }
+        public override Color ImageMarginGradientBegin { get { return Grund; } }
+        public override Color ImageMarginGradientMiddle { get { return Grund; } }
+        public override Color ImageMarginGradientEnd { get { return Grund; } }
+        public override Color SeparatorDark { get { return Rand; } }
+        public override Color SeparatorLight { get { return Grund; } }
+    }
+
+    public DunklesMenue() {
+        ShowImageMargin = false;
+        BackColor = Color.FromArgb(40, 40, 46);
+        ForeColor = Color.White;
+        Font = new Font("Segoe UI", 10f);
+        Renderer = new ToolStripProfessionalRenderer(new Farben());
+    }
+
+    public ToolStripItem Punkt(string text, EventHandler klick) {
+        ToolStripItem i = Items.Add(text, null, klick);
+        i.ForeColor = Color.White;
+        i.Padding = new Padding(6, 4, 6, 4);
+        return i;
+    }
+}
+
+// =====================================================================
 //  Startbildschirm: Ordner waehlen
 // =====================================================================
 public class StartForm : ModernForm {
@@ -597,6 +785,9 @@ public class StartForm : ModernForm {
     List<RectangleF> hitR = new List<RectangleF>();
     List<string> hitN = new List<string>();
     string hover, dragZiel;
+    List<Profil> profilVersteckt = new List<Profil>();
+
+    static string Kurz(string s) { return s.Length > 28 ? s.Substring(0, 27) + "…" : s; }
 
     Font fTitel = new Font("Segoe UI Semibold", 22f);
     Font fSub   = new Font("Segoe UI", 11f);
@@ -625,17 +816,107 @@ public class StartForm : ModernForm {
         ClientSize = new Size(Math.Min((int)(1020 * s), wa.Width - 40), Math.Min((int)(680 * s), wa.Height - 40));
         MinimumSize = new Size((int)(860 * s), (int)(600 * s));
         einst = Speicher.LadeEinst();
+        // zuletzt benutzte Profile zuerst
+        einst.Profile.Sort(delegate(Profil a, Profil b) { return b.Benutzt.CompareTo(a.Benutzt); });
     }
 
     protected override void OnLoad(EventArgs e) {
         base.OnLoad(e);
-        if (einst.Quelle != null && Directory.Exists(einst.Quelle)) SetQuelle(einst.Quelle);
-        if (einst.Ziel != null && Directory.Exists(einst.Ziel)) SetZiel(einst.Ziel);
+        // auch fehlende Ordner anzeigen (z. B. USB-Platte nicht eingesteckt) -> Karte zeigt "nicht gefunden"
+        if (einst.Quelle != null) SetQuelle(einst.Quelle);
+        if (einst.Ziel != null) SetZiel(einst.Ziel);
+    }
+
+    // ---------- Profile ----------
+    static bool Selbe(string a, string b) { return (a == null && b == null) || BildTools.Gleich(a, b); }
+
+    // aktuelle Ordner merken (beim aktiven Profil automatisch mit)
+    void EinstSichern() {
+        einst.Quelle = Quelle;
+        einst.Ziel = Ziel;
+        Speicher.SpeichereEinst(einst);
+    }
+
+    void ProfilWaehlen(Profil p) {
+        einst.AktivesProfil = p.Name;
+        einst.Sortierung = p.Sortierung ?? "ordner";
+        if (!Selbe(Quelle, p.Quelle)) SetQuelle(p.Quelle);
+        if (!Selbe(Ziel, p.Ziel)) SetZiel(p.Ziel);
+        einst.Quelle = p.Quelle; einst.Ziel = p.Ziel;
+        Speicher.SpeichereEinst(einst);
+        BerechneResume();
+        Invalidate();
+    }
+
+    string NamePruefen(string name, Profil ausser) {
+        Profil da = einst.Finde(name);
+        return (da != null && da != ausser) ? "Ein Profil mit diesem Namen gibt es schon" : null;
+    }
+
+    void NeuesProfil() {
+        string name = NameDialog.Frage(this, "Neues Profil",
+            "Wie soll das Profil heißen?  z. B. „Hochzeit“ oder „Reise nach Tansania“", "",
+            delegate(string n) { return NamePruefen(n, null); });
+        if (name == null) return;
+        Profil p = new Profil();
+        p.Name = name;
+        p.Benutzt = DateTime.Now;
+        // ohne aktives Profil: die gerade gewaehlten Ordner werden zum neuen Profil.
+        // war schon ein Profil aktiv: neues Profil startet leer
+        if (einst.Aktiv == null) { p.Quelle = Quelle; p.Ziel = Ziel; p.Sortierung = einst.Sortierung; }
+        einst.Profile.Insert(0, p);
+        ProfilWaehlen(p);
+    }
+
+    void ProfilUmbenennen(Profil p) {
+        string name = NameDialog.Frage(this, "Profil umbenennen", "Neuer Name für „" + p.Name + "“:", p.Name,
+            delegate(string n) { return NamePruefen(n, p); });
+        if (name == null) return;
+        bool aktiv = einst.Aktiv == p;
+        p.Name = name;
+        if (aktiv) einst.AktivesProfil = name;
+        Speicher.SpeichereEinst(einst);
+        Invalidate();
+    }
+
+    void ProfilLoeschen(Profil p) {
+        if (MessageBox.Show(this, "Profil „" + p.Name + "“ löschen?\n\nDeine Fotos, Ordner und gespeicherten Kopien bleiben unverändert.",
+                "Profil löschen", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        if (einst.Aktiv == p) einst.AktivesProfil = null;   // Ordner bleiben gewaehlt, nur ohne Profil
+        einst.Profile.Remove(p);
+        Speicher.SpeichereEinst(einst);
+        Invalidate();
+    }
+
+    DunklesMenue menue;
+
+    void ZeigeMenue(DunklesMenue m, Point wo) {
+        if (menue != null) menue.Dispose();
+        menue = m;
+        m.Show(this, wo);
+    }
+
+    void ProfilMenue(Profil p, Point wo) {
+        DunklesMenue m = new DunklesMenue();
+        if (einst.Aktiv != p) m.Punkt("Öffnen", delegate { ProfilWaehlen(p); });
+        m.Punkt("Umbenennen …", delegate { ProfilUmbenennen(p); });
+        m.Punkt("Löschen …", delegate { ProfilLoeschen(p); });
+        ZeigeMenue(m, wo);
+    }
+
+    void MehrMenue(Point wo) {
+        DunklesMenue m = new DunklesMenue();
+        foreach (Profil p in profilVersteckt) {
+            Profil q = p;
+            m.Punkt(q.Name, delegate { ProfilWaehlen(q); });
+        }
+        ZeigeMenue(m, wo);
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e) {
         scanId++; zielScanId++;
         Leere(quelleThumbs); Leere(zielThumbs);
+        if (menue != null) menue.Dispose();
         base.OnFormClosed(e);
     }
 
@@ -723,8 +1004,8 @@ public class StartForm : ModernForm {
 
     void BerechneResume() {
         resumeText = null;
-        if (!scanFertig || Quelle == null) return;
-        Fortschritt f = Speicher.LadeFortschritt(Quelle);
+        if (!scanFertig || Quelle == null || Ziel == null || !zielExistiert) return;
+        Fortschritt f = Speicher.LadeFortschritt(Quelle, Ziel);
         if (f.Letztes == null) return;
         string letztes = f.Letztes;
         int idx = gefiltert.FindIndex(delegate(FileInfo x) { return string.Equals(x.FullName, letztes, StringComparison.OrdinalIgnoreCase); });
@@ -749,6 +1030,7 @@ public class StartForm : ModernForm {
         einst.Zuletzt.RemoveAll(delegate(string z) { return BildTools.Gleich(z, Quelle); });
         einst.Zuletzt.Insert(0, Quelle);
         if (einst.Zuletzt.Count > 6) einst.Zuletzt.RemoveRange(6, einst.Zuletzt.Count - 6);
+        if (einst.Aktiv != null) einst.Aktiv.Benutzt = DateTime.Now;
         Speicher.SpeichereEinst(einst);
         Dateien = gefiltert;
         DialogResult = DialogResult.OK;
@@ -857,7 +1139,57 @@ public class StartForm : ModernForm {
         float y = 28 * S + g.MeasureString("Ag", fTitel).Height;
         using (SolidBrush b = new SolidBrush(Grau))
             g.DrawString("Fotos durchsehen und die besten mit einem Klick sichern", fSub, b, m + 2 * S, y);
-        y += g.MeasureString("Ag", fSub).Height + 24 * S;
+        y += g.MeasureString("Ag", fSub).Height + 20 * S;
+
+        float ph = 32 * S;
+        // Beschriftungen buendig, solange beide Zeilen sichtbar sind
+        float labW = (einst.Profile.Count == 0 && einst.Zuletzt.Count > 0
+            ? Math.Max(g.MeasureString("PROFIL", fKlein).Width, g.MeasureString("ZULETZT BENUTZT", fKlein).Width)
+            : g.MeasureString("PROFIL", fKlein).Width) + 14 * S;
+
+        // Profile
+        {
+            SizeF lm = g.MeasureString("PROFIL", fKlein);
+            using (SolidBrush b = new SolidBrush(Grau)) g.DrawString("PROFIL", fKlein, b, m, y + (ph - lm.Height) / 2f);
+            float x = m + labW, platz = W - m - x;
+            string neuText = "+   Neues Profil";
+            float wNeu = g.MeasureString(neuText, fPill).Width + 28 * S + 8 * S;
+            float wMehr = g.MeasureString("+" + einst.Profile.Count + " weitere  ▾", fPill).Width + 28 * S + 8 * S;
+            List<Profil> sicht = new List<Profil>(einst.Profile);
+            Profil aktiv = einst.Aktiv;
+            profilVersteckt.Clear();
+            // passt nicht alles in die Zeile: Rest kommt ins "weitere"-Menue, das aktive Profil bleibt immer sichtbar
+            Func<List<Profil>, float> breite = delegate(List<Profil> l) {
+                float sum = 0;
+                foreach (Profil p in l) sum += g.MeasureString(Kurz(p.Name), fPill).Width + 28 * S + 8 * S;
+                return sum;
+            };
+            if (breite(sicht) + wNeu > platz) {
+                while (sicht.Count > 0 && breite(sicht) + wNeu + wMehr > platz) {
+                    int weg = sicht.Count - 1;
+                    if (sicht[weg] == aktiv && weg > 0) weg--;
+                    profilVersteckt.Insert(0, sicht[weg]);
+                    sicht.RemoveAt(weg);
+                }
+            }
+            foreach (Profil p in sicht) {
+                bool ist = p == aktiv;
+                float w = Pill(g, S, (ist ? "●  " : "") + Kurz(p.Name), fPill, x, y, ph,
+                    ist ? Color.FromArgb(85, 245, 200, 50) : Color.FromArgb(38, 255, 255, 255), Color.White, "profil:" + einst.Profile.IndexOf(p));
+                x += w + 8 * S;
+            }
+            if (profilVersteckt.Count > 0)
+                x += Pill(g, S, "+" + profilVersteckt.Count + " weitere  ▾", fPill, x, y, ph, Color.FromArgb(38, 255, 255, 255), Color.White, "profilmehr") + 8 * S;
+            x += Pill(g, S, neuText, fPill, x, y, ph, Color.FromArgb(18, 255, 255, 255), Color.FromArgb(200, 200, 208), "profilneu") + 14 * S;
+            if (einst.Profile.Count == 0) {
+                string hint = "Ordner-Paare speichern, z. B. „Hochzeit“ oder „Reise nach Tansania“";
+                SizeF hm = g.MeasureString(hint, fPill);
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(115, 115, 122)))
+                    g.DrawString(hint, fPill, b, new RectangleF(x, y + (ph - hm.Height) / 2f, Math.Max(0, W - m - x), hm.Height),
+                        new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter });
+            }
+            y += ph + 18 * S;
+        }
 
         // Karten
         float gap = 22 * S, cw = (W - 2 * m - gap) / 2f;
@@ -884,13 +1216,12 @@ public class StartForm : ModernForm {
         Karte(g, S, new RectangleF(m + cw + gap, y, cw, ch), 2, "KOPIEN SPEICHERN IN", Ziel, info2, f2, zielThumbs, "karte2", Stil.Gruen);
         y += ch + 22 * S;
 
-        // Zuletzt benutzt
-        float ph = 32 * S;
-        if (einst.Zuletzt.Count > 0) {
+        // Zuletzt benutzt (nur solange es keine Profile gibt - danach uebernehmen die Profile diese Rolle)
+        if (einst.Zuletzt.Count > 0 && einst.Profile.Count == 0) {
             string lab = "ZULETZT BENUTZT";
             SizeF lm = g.MeasureString(lab, fKlein);
             using (SolidBrush b = new SolidBrush(Grau)) g.DrawString(lab, fKlein, b, m, y + (ph - lm.Height) / 2f);
-            float x = m + lm.Width + 14 * S;
+            float x = m + labW;
             for (int i = 0; i < einst.Zuletzt.Count; i++) {
                 string n = BildTools.Anzeigename(einst.Zuletzt[i]);
                 float w = g.MeasureString(n, fPill).Width + 28 * S;
@@ -923,7 +1254,9 @@ public class StartForm : ModernForm {
             g.DrawString(knopf, fKnopf, b, br, new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center });
         if (bereit) Hit(br, "los");
 
-        string tipp = "Tipp: Ordner einfach aus dem Explorer auf eine Karte ziehen     ·     Enter = Start     ·     Esc = Beenden";
+        string tipp = einst.Profile.Count > 0
+            ? "Rechtsklick auf ein Profil = umbenennen oder löschen     ·     Enter = Start     ·     Esc = Beenden"
+            : "Tipp: Ordner einfach aus dem Explorer auf eine Karte ziehen     ·     Enter = Start     ·     Esc = Beenden";
         using (SolidBrush b = new SolidBrush(Color.FromArgb(115, 115, 122)))
             g.DrawString(tipp, fPill, b, new RectangleF(m, by + 17 * S, W - 2 * m - bw - 20 * S, bh),
                 new StringFormat(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter });
@@ -942,21 +1275,39 @@ public class StartForm : ModernForm {
         if (hover != null) { hover = null; Invalidate(); }
     }
 
+    Profil ProfilAus(string h) {
+        int i;
+        if (h == null || !h.StartsWith("profil:") || !int.TryParse(h.Substring(7), out i) || i < 0 || i >= einst.Profile.Count) return null;
+        return einst.Profile[i];
+    }
+
     protected override void OnMouseUp(MouseEventArgs e) {
         base.OnMouseUp(e);
-        if (e.Button != MouseButtons.Left) return;
         string h = HitAt(e.Location);
         if (h == null) return;
-        if (h == "karte1") {
+        if (e.Button == MouseButtons.Right) {
+            Profil rp = ProfilAus(h);
+            if (rp != null) ProfilMenue(rp, e.Location);
+            return;
+        }
+        if (e.Button != MouseButtons.Left) return;
+        Profil pp = ProfilAus(h);
+        if (pp != null) {
+            if (einst.Aktiv != pp) ProfilWaehlen(pp);
+        } else if (h == "profilneu") {
+            NeuesProfil();
+        } else if (h == "profilmehr") {
+            MehrMenue(e.Location);
+        } else if (h == "karte1") {
             string p = OrdnerDialog.Waehlen(this, "Bilderordner wählen – Unterordner werden mit durchsucht",
                 Quelle ?? (einst.Zuletzt.Count > 0 ? einst.Zuletzt[0] : null));
-            if (p != null) SetQuelle(p);
+            if (p != null) { SetQuelle(p); EinstSichern(); }
         } else if (h == "karte2") {
             string p = OrdnerDialog.Waehlen(this, "Zielordner für die Kopien wählen", Ziel ?? Quelle);
-            if (p != null) SetZiel(p);
+            if (p != null) { SetZiel(p); EinstSichern(); }
         } else if (h.StartsWith("recent:")) {
             int i = int.Parse(h.Substring(7));
-            if (i < einst.Zuletzt.Count) SetQuelle(einst.Zuletzt[i]);
+            if (i < einst.Zuletzt.Count) { SetQuelle(einst.Zuletzt[i]); EinstSichern(); }
         } else if (h == "vonvorne") {
             VonVorne = !VonVorne; Invalidate();
         } else if (h == "los") {
@@ -999,8 +1350,8 @@ public class StartForm : ModernForm {
         string p = DragPfad(e.Data);
         string z = dragZiel;
         dragZiel = null;
-        if (p != null && z == "karte1") SetQuelle(p);
-        else if (p != null && z == "karte2") SetZiel(p);
+        if (p != null && z == "karte1") { SetQuelle(p); EinstSichern(); }
+        else if (p != null && z == "karte2") { SetZiel(p); EinstSichern(); }
         Invalidate();
     }
 }
@@ -1023,7 +1374,7 @@ public class ZoomBox : Control {
     string hover;
     bool overlays = true;
 
-    public string SerieText, DupText;
+    public string SerieText, DupText, OrdnerText;
     public Color DupFarbe = Color.SteelBlue;
 
     Font fTitel = new Font("Segoe UI Semibold", 15f);
@@ -1229,7 +1580,7 @@ public class ZoomBox : Control {
         float rx = W - 20;
         rx -= Pill(g, "Vollbild   F", fPill, rx, 20, Stil.Glas, "voll", 1) + 10;
         if (!string.IsNullOrEmpty(SortText)) rx -= Pill(g, SortText, fPill, rx, 20, Stil.Glas, "sort", 1) + 10;
-        rx -= Pill(g, "Ordner   O", fPill, rx, 20, Stil.Glas, "ordner", 1) + 10;
+        rx -= Pill(g, OrdnerText ?? "Ordner   O", fPill, rx, 20, Stil.Glas, "ordner", 1) + 10;
         if (!string.IsNullOrEmpty(Hinweis)) rx -= Pill(g, Hinweis, fPill, rx, 20, Color.FromArgb(225, HinweisFarbe), null, 1) + 10;
         if (!string.IsNullOrEmpty(DupText)) Pill(g, DupText, fPill, rx, 20, Color.FromArgb(225, DupFarbe), null, 1);
 
@@ -1412,8 +1763,8 @@ public class Vorlader : IDisposable {
                 double s = -1;
                 try { b = BildTools.Dekodiere(p); s = BildTools.Schaerfe(b); } catch { }
                 lock (sperre) {
-                    if (ende || fertig.ContainsKey(p) || !wunsch.Contains(p)) { if (b != null) b.Dispose(); if (!fertig.ContainsKey(p) && !ende) fertig[p] = null; }
-                    else { fertig[p] = b; schaerfeFertig[p] = s; }
+                    if (ende || fertig.ContainsKey(p) || !wunsch.Contains(p)) { if (b != null) b.Dispose(); }
+                    else { fertig[p] = b; schaerfeFertig[p] = s; }   // b == null: defekte Datei, nicht endlos neu versuchen
                 }
             }
         }
@@ -1641,7 +1992,9 @@ public class ViewerForm : ModernForm {
     const int NEBEN = 5;                       // Bilder davor / danach im Filmstreifen
     const int MAX_SERIE = 6;
 
-    string quelle, ziel, sortierung;
+    string quelle, ziel, sortierung, profil;
+    bool sortiertGerade;
+    Dictionary<string, bool> wirklichGleich = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
     List<FileInfo> dateien;
     int index;
     Dictionary<string, string> kopiert = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -1678,10 +2031,13 @@ public class ViewerForm : ModernForm {
         Bild.BildKlick += delegate { if (Bild.Eingabe != null) { EingabeAus(); return; } CopyBild(); };
         Bild.Aktion += delegate { Aktion(Bild.LetzteAktion); };
 
-        sortierung = Speicher.LadeEinst().Sortierung;
+        Einstellungen einst = Speicher.LadeEinst();
+        sortierung = einst.Sortierung;
+        profil = einst.Aktiv != null ? einst.Aktiv.Name : null;
+        Bild.OrdnerText = profil != null ? "Profil: " + (profil.Length > 24 ? profil.Substring(0, 23) + "…" : profil) + "   O" : "Ordner   O";
 
         // schon gespeicherte Bilder: aus dem Fortschritt + gleicher Name/Groesse im Zielordner
-        Fortschritt f = Speicher.LadeFortschritt(quelle);
+        Fortschritt f = Speicher.LadeFortschritt(quelle, ziel);
         foreach (KeyValuePair<string, string> p in f.Kopiert) kopiert[p.Key] = p.Value;
         Dictionary<string, FileInfo> imZiel = new Dictionary<string, FileInfo>(StringComparer.OrdinalIgnoreCase);
         try { foreach (FileInfo z in new DirectoryInfo(ziel).GetFiles()) imZiel[z.Name] = z; } catch { }
@@ -1698,17 +2054,25 @@ public class ViewerForm : ModernForm {
 
         Shown += delegate {
             if (sortierung == "datum") SetSortierung("datum"); else ShowBild();
+            if (IsDisposed || !Visible) return;
             if (startMeldung != null) ZeigeMeldung(startMeldung + "     ·     Zahl tippen = springen");
             StarteDuplikatSuche();
         };
         FormClosing += delegate { Speichern(); };
-        FormClosed += delegate { Bild.Image = null; vorlader.Dispose(); };
+        FormClosed += delegate {
+            Bild.Image = null;
+            vorlader.Dispose();
+            foreach (Image t in thumbs.Values) if (t != null) t.Dispose();
+            thumbs.Clear();
+            if (meldungTimer != null) meldungTimer.Dispose();
+        };
     }
 
     // ---------- Duplikate (im Hintergrund) ----------
     void StarteDuplikatSuche() {
         List<FileInfo> alle = new List<FileInfo>(dateien);
         Thread t = new Thread(delegate() {
+          try {
             Dictionary<long, List<FileInfo>> nachGroesse = new Dictionary<long, List<FileInfo>>();
             foreach (FileInfo fi in alle) {
                 List<FileInfo> l;
@@ -1730,12 +2094,12 @@ public class ViewerForm : ModernForm {
             Dictionary<string, List<string>> ergebnis = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (List<string> l in nachHash.Values)
                 if (l.Count > 1) foreach (string p in l) ergebnis[p] = l;
-            try {
-                BeginInvoke(new MethodInvoker(delegate {
-                    duplikate = ergebnis;
-                    if (dateien.Count > 0) { UpdateStreifen(); UpdateInfo(); }
-                }));
-            } catch { }
+            BeginInvoke(new MethodInvoker(delegate {
+                if (IsDisposed) return;
+                duplikate = ergebnis;
+                if (dateien.Count > 0) { UpdateStreifen(); UpdateInfo(); }
+            }));
+          } catch { }   // Hintergrundsuche darf das Programm nie abstuerzen lassen
         });
         t.IsBackground = true;
         t.Priority = ThreadPriority.BelowNormal;
@@ -1748,9 +2112,18 @@ public class ViewerForm : ModernForm {
         if (!duplikate.TryGetValue(f.FullName, out gruppe)) return null;
         foreach (string p in gruppe) {
             string d;
-            if (!string.Equals(p, f.FullName, StringComparison.OrdinalIgnoreCase) && kopiert.TryGetValue(p, out d)) return d;
+            if (string.Equals(p, f.FullName, StringComparison.OrdinalIgnoreCase) || !kopiert.TryGetValue(p, out d)) continue;
+            if (File.Exists(d) && WirklichGleich(f.FullName, p)) return d;
         }
         return null;
+    }
+
+    // der Schnell-Fingerabdruck liest nur Anfang + Ende - bevor wir aufs Kopieren verzichten, Byte fuer Byte pruefen
+    bool WirklichGleich(string a, string b) {
+        string key = string.Compare(a, b, StringComparison.OrdinalIgnoreCase) < 0 ? a + "|" + b : b + "|" + a;
+        bool r;
+        if (!wirklichGleich.TryGetValue(key, out r)) { r = BildTools.DateienGleich(a, b); wirklichGleich[key] = r; }
+        return r;
     }
 
     // ---------- Serien ----------
@@ -1999,7 +2372,7 @@ public class ViewerForm : ModernForm {
         Bild.Gespeichert = gespeichert;
         Bild.SortText = sortierung == "datum" ? "Sortiert: Datum   S" : "Sortiert: Ordner   S";
         Bild.Invalidate();
-        Text = "Bilder-Kopierer  |  " + kopiert.Count + " gespeichert in " + ziel;
+        Text = "Bilder-Kopierer" + (profil != null ? "  ·  " + profil : "") + "  |  " + kopiert.Count + " gespeichert in " + ziel;
     }
 
     void ZeigeMeldung(string text) {
@@ -2055,13 +2428,15 @@ public class ViewerForm : ModernForm {
         }
     }
 
-    // entfernt nur die KOPIE im Zielordner - das Original bleibt immer unangetastet
+    // entfernt nur die KOPIE im Zielordner - das Original bleibt immer unangetastet.
+    // Teilen sich identische Fotos eine Kopie, bleibt die Datei, solange ein anderes sie noch braucht.
     void EntferneKopie(FileInfo f) {
         string dest;
         if (!kopiert.TryGetValue(f.FullName, out dest)) return;
+        kopiert.Remove(f.FullName);
+        foreach (string k in kopiert.Values)
+            if (string.Equals(k, dest, StringComparison.OrdinalIgnoreCase)) return;
         try { File.Delete(dest); } catch { }
-        foreach (string k in new List<string>(kopiert.Keys))
-            if (string.Equals(kopiert[k], dest, StringComparison.OrdinalIgnoreCase)) kopiert.Remove(k);
     }
 
     public void CopyBild() {
@@ -2077,19 +2452,29 @@ public class ViewerForm : ModernForm {
     }
 
     public void SetSortierung(string modus) {
-        string akt = dateien[index].FullName;
+        if (sortiertGerade) return;              // waehrend des Einlesens nicht nochmal starten (S doppelt gedrueckt)
+        sortiertGerade = true;
+        try { Sortiere(modus); } finally { sortiertGerade = false; }
+    }
+
+    void Sortiere(string modus) {
         if (modus == "datum") {
             Cursor = Cursors.WaitCursor;
             int n = 0;
-            foreach (FileInfo f in dateien) {
+            // ueber eine Kopie laufen: waehrend DoEvents darf nichts die Liste veraendern
+            foreach (FileInfo f in new List<FileInfo>(dateien)) {
                 ExifVon(f);
                 if (++n % 25 == 0) {
                     Bild.Zeile2 = "Lese Aufnahmedaten … " + n + " von " + dateien.Count;
                     Bild.Refresh();
                     Application.DoEvents();
+                    if (IsDisposed || !Visible) return;     // Fenster wurde inzwischen geschlossen
                 }
             }
             Cursor = Cursors.Default;
+        }
+        string akt = dateien[index].FullName;           // erst jetzt: man darf waehrend des Einlesens weiterblaettern
+        if (modus == "datum") {
             dateien.Sort(delegate(FileInfo a, FileInfo b) {
                 int c = GetDatum(a).CompareTo(GetDatum(b));
                 return c != 0 ? c : StringComparer.CurrentCultureIgnoreCase.Compare(a.FullName, b.FullName);
